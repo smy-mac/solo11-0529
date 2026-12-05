@@ -64,11 +64,31 @@ def test(ledger, data, config):
                witness=witness, temperature_ids=[k for k, _ in latest], seq=ledger.seq,
                respiration=respiration, foreign=foreign, uses=uses, reasons=reasons,
                version=config['id'], withdrawn=False)
+    rescreen_link = _rescreen_link(ledger, p)
+    if rescreen_link is not None:
+        row['rescreen'] = rescreen_link
     ledger.put('maturity_tests', data['id'], row)
     if current:
         update(ledger, p, data['at'], test=data['id'], frozen=p['frozen'] and not uses,
                prior_test=data['id'] if uses else p.get('prior_test'))
+    if rescreen_link is not None and current:
+        handling._sync_plan(ledger, rescreen_link['plan'], data['at'])
     return {'test': row, 'balance': totals(p['parts'])}, reasons or (['REWORK_ONLY'] if uses == ['rework'] else [])
+
+
+def _rescreen_link(ledger, portion):
+    """Find the re-screen arrangement this portion's verdict belongs to, if any.
+
+    Only the actual product of a settled screening lot (pass one) or rescreen lot
+    (pass two) counts; reports on other piles never unlock or settle a pass.
+    """
+    for lot in ledger.rows('screening_lots').values():
+        if (lot.get('pass') == 1 and lot['status'] == 'settled'
+                and lot.get('destinations', {}).get('product') == portion['id']):
+            return dict(plan=lot['plan'], lot=lot['evidence'], grade=lot['grade'], pass_=1)
+    for row in ledger.rows('rescreen_lots').values():
+        if row['status'] == 'settled' and row.get('destinations', {}).get('product') == portion['id']:
+            return dict(plan=row['id'], lot=row['evidence'], grade=row['grade'], pass_=2)
 
 
 def dispatch(ledger, data, config):
@@ -116,5 +136,8 @@ def withdraw(ledger, data, config):
 
 
 COMMANDS = {'product register': handling.register, 'product turn': handling.turn,
-            'product screen': handling.screen, 'product observe': observe, 'product test': test,
+            'product screen': handling.screen, 'product rescreen': handling.rescreen,
+            'product rescreen-plan': handling.rescreen_plan,
+            'product rescreen-status': handling.rescreen_status,
+            'product observe': observe, 'product test': test,
             'product dispatch': dispatch, 'product withdraw-test': withdraw}

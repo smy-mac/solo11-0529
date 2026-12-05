@@ -49,13 +49,24 @@ python3 -B -m unittest
 | --- | --- |
 | `product register` | `id, kind, source, position, amounts, c, n, witness`，`kind` 为 `pile` 或 `product`。|
 | `product turn` | `id, portion, position, amounts, witness`，可用 `source_amounts` 按来源给向量，或 `plan: true` 登记计划。|
-| `product screen` | `id`（工次）、`portion, outputs`，可选 `input`。`outputs` 的 `product, return, loss` 均给质量向量与 `witness`，可指定 `id, position`。有损失填 `loss_reason`。更正填 `corrects`（上次争议实作编号），使用原工次。|
+| `product screen` | `id`（工次）、`portion, outputs`，可选 `input`。挂复筛安排时附 `plan, grade`。`outputs` 的 `product, return, loss` 均给质量向量与 `witness`，可指定 `id, position`；分量缺项按零计。有损失填 `loss_reason`。更正填 `corrects`（上次争议实作编号），使用原工次。|
+| `product rescreen-plan` | `id, portion, floor, grades`，可选 `second_grades`（默认同 `grades`），`scenarios` 最多六套。安排本身不占量；无安排能保住 `floor` 时回执 `RESCREEN_FLOOR_UNATTAINABLE`，返回可保住的最大净得量且不签安排、不扣料。|
+| `product rescreen` | `id, plan, lot, grade, outputs`，争议更正附 `corrects`。只处理第一遍实际留下、尚未动用的整份筛上料。|
+| `product rescreen-status` | `id`（安排编号）。返回首选筛档、保底/最高净得量，以及已取得 A、待检和仅 B 的实称分量。|
 | `product observe` | `id, portion, generation, observed, temperature, ambient, witness`。|
 | `product test` | `id, portion, generation, observed, respiration, foreign, witness`。可附 `observations` 数组，同时登记测温。化验见证独立于实作见证。|
 | `product dispatch` | `portion, use, recipient, amounts, witness`，按现存组成同比。`use` 为 `A, B, rework`；返工还需新份额 `id, position`。|
 | `product withdraw-test` | `evidence`（检测编号）、`witness`。|
 
 翻堆后的旧堆余料和新堆分别复测。筛分争议锁定原份额，闭合修正才生成各去向。成品检测依据两条适用的温度观察、呼吸活性及异物率。出场改变余料世代；后续放行使用当前世代证据。撤检冻结相关现存量并保留既交付去向。返料和返工份额可按现存质量参加重新配料。
+
+## 复筛安排
+
+一份安排只处理一堆现存料、最多两遍，第二遍仅处理第一遍留下的筛上料。`scenarios` 为具名试筛情形，每套按可用筛档给出逐遍的三分量称量与化验条件（用途、呼吸、异物），逐分量守恒：第一遍对全堆守恒，第二遍对该档第一遍的筛上料守恒。情形名仅留在安排内，操作员现场只能凭第一遍实际可见的 Time、成品称量和有效用途裁决分支；两套情形在第一遍可见结果相同时，安排强制共用同一个后续动作，无法据情形名分开选档。
+
+安排按最大最小（maximin）策略给出每个首选筛档下可执行的决策规则、该规则能保住的最低 A 类净得量和可能达到的最高净得量，并标出默认首选与所有可签筛档。默认取舍为先最大化保底净得量，再比总产出和上限；因此当另一开局同样能保底下限时，班组仍可从回执查出它为何可签。净得量只计本工次新出、经有效化验取得 A 用途的两遍成品实称；筛上料、待检成品和仅获 B 的成品均不计入，状态查询分别列示 `secured_a`、`pending`、`b_only`。
+
+第一遍照 `product screen` 现行规则过账并附 `plan, grade`；称量不合走现有争议更正，争议未结清没有可供复筛的料。`product test` 对实际第一遍成品作出的有效用途裁决（含仅 B）才会缩小情形范围，别堆报告、过期世代、撤检或无有效用途的检测均不能解锁第二遍。第二遍经 `product rescreen` 领取整份现存筛上料，同一份返料不能重复领取、不能用别工次同重料替换或配料后再筛。实际称量与试筛预测不符时保留已发生实绩，按实际化验结算，并以 `RESCREEN_COMMITMENT_UNVERIFIABLE` 标明原得量承诺无法凭试筛资料核定。第二遍入账后再给第一遍余货重测，不改写当时选档，也不能使同一筛上料重新可复筛。所有复筛表随 `audit` 独立重放核对。
 
 ## 查账
 

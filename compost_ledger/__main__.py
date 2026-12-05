@@ -9,7 +9,7 @@ from .store import Ledger, Rejected, TABLES, dump
 
 GROUPS = dict(blend='register plan charge survey',
               tunnel='register authorize settle observe reconcile-water',
-              product='register turn screen observe test dispatch withdraw-test')
+              product='register turn screen rescreen rescreen-plan rescreen-status observe test dispatch withdraw-test')
 
 
 def parser():
