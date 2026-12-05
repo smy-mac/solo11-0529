@@ -3,6 +3,7 @@ from fractions import Fraction
 
 from .audit import audit
 from .model import totals
+from . import baskets
 
 
 def amounts(b, i, w):
@@ -40,8 +41,10 @@ class Shift:
         return self.do('tunnel', 'tunnel register', at, id=self.id('tunnel'), position=position,
                        temperature=30000, **({'load': load} if load else {}))
 
-    def authorize(self, name, portion, start, end, expect='accepted', recovery=False):
-        self.do(name, 'tunnel authorize', start, expect, id=self.id(name), tunnel=self.id('tunnel'),
+    def authorize(self, name, portion, start, end, expect='accepted', recovery=False,
+                  tunnel=None):
+        self.do(name, 'tunnel authorize', start, expect, id=self.id(name),
+                tunnel=tunnel or self.id('tunnel'),
                 portion=portion, start=start, end=end, witness='巡检签名', recovery=recovery)
 
     def settle(self, label, segment, end, degraded, evaporated=0, out=5, expect='accepted',
@@ -202,8 +205,201 @@ def linked_fixture(s):
          amounts=amounts(28, 0, 21), witness='成品出场磅单')
 
 
+def _replay_copy(ledger, cutoff=None):
+    """An independent in-memory ledger rebuilt by replaying accepted facts.
+
+    ``cutoff`` restricts the replay to requests at or before that sequence, so a
+    negative probe sees exactly the state the fixture had reached at that point
+    even when the ledger already carries later fixtures from a repeated demo.
+    """
+    import json
+    from .store import Ledger
+    copy = Ledger(':memory:')
+    copy.init()
+    query = 'SELECT command,body FROM requests'
+    params = ()
+    if cutoff is not None:
+        query += ' WHERE seq<=?'
+        params = (cutoff,)
+    query += ' ORDER BY seq'
+    for command, body in ledger.db.execute(query, params).fetchall():
+        copy.submit(command, json.loads(body))
+    return copy
+
+
+def basket_fixture(s):
+    """Four rigid baskets: move B and authorize it, then move A and re-adjudicate."""
+    at = 5000
+    # The synthetic piles are pure water skeletons; allow any water rate so the
+    # volume/porosity evidence is what gets adjudicated (zero nitrogen is
+    # treated as no C/N ratio for rigid-basket piles).  The late effective point
+    # keeps the configuration history valid when this fixture runs in `demo`.
+    s.do('rules', 'blend register', at, id=s.id('rules'), effective=at,
+         rules=dict(water=[0, 1]))
+    pile, moved_b, moved_a = s.id('pile'), s.id('pile-b'), s.id('pile-a')
+    basket_ids = [s.id(name) for name in ('A', 'B', 'C', 'D')]
+    basket_rows = [dict(id=basket_id, mass=amounts(0, 0, 3000), volume=[3, 6],
+                        witness='筐体实称') for basket_id in basket_ids]
+    s.do('opening', 'product register', at, id=pile, kind='pile', source=s.id('single-source'),
+         position=s.id('bay-1'), amounts=amounts(0, 0, 12000), c=0, n=0,
+         witness='开账称量', basket_group=s.id('group'), baskets=basket_rows)
+    readings = [
+        dict(id=s.id('read-all'), baskets=basket_ids, volume=17, witness='整堆实测'),
+        dict(id=s.id('read-ab'), baskets=basket_ids[0:2], volume=9, witness='A+B 实测'),
+        dict(id=s.id('read-bc'), baskets=basket_ids[1:3], volume=9, witness='B+C 实测'),
+        dict(id=s.id('read-ac'), baskets=[basket_ids[0], basket_ids[2]], volume=7,
+             witness='A+C 实测'),
+    ]
+    # The four-basket pile at 17 L clears the 1/4 porosity floor (16 L); the
+    # readings fully determine each basket volume through the LP system.
+    survey = s.do('survey', 'blend survey', at, id=s.id('survey'),
+                  portion=pile, readings=readings, witness='结构读数登记')
+    assert survey['basket_structure']['reasons'] == []
+    # Whole-basket move of B: the scale ticket must equal B's exact mass vector.
+    turn_b = s.do('move-b', 'product turn', at + 1, id=moved_b, portion=pile,
+                  position=s.id('bay-2'), amounts=amounts(0, 0, 3000),
+                  baskets=[s.id('B')], witness='整筐转运')
+    assert turn_b['turn']['moved_mass'] == amounts(0, 0, 3000)
+    assert totals(turn_b['remainder']['parts']) == amounts(0, 0, 9000)
+    assert totals(turn_b['portion']['parts']) == amounts(0, 0, 3000)
+    s.do('tunnel-b', 'tunnel register', at + 1, id=s.id('tunnel-b'),
+         position=s.id('bay-2'), temperature=30000)
+    s.authorize('run-b', moved_b, at + 2, at + 10, tunnel=s.id('tunnel-b'))
+    evidence_b = s.ledger.get('authorizations', s.id('run-b'))['basket_evidence']
+    assert (evidence_b['volume_envelope']['minimum'] ==
+            evidence_b['volume_envelope']['maximum'] == Fraction(11, 2))
+    # read-ac never names B, so only the three readings touching B support it.
+    assert evidence_b['readings'] == [s.id(name) for name in
+                                      ('read-ab', 'read-all', 'read-bc')]
+    # A failed attempt one gram short changes neither pile nor basket
+    # ownership.  Rejected requests do not become replayable facts, so these
+    # negative probes run against an isolated copy rebuilt only through the
+    # basket move just accepted (located by its request key), which is the
+    # correct state whether this is a first run or an idempotent replay.
+    cutoff = s.ledger.db.execute(
+        'SELECT seq FROM requests WHERE key=?', (s.id('move-b'),)).fetchone()[0]
+    probe = _replay_copy(s.ledger, cutoff)
+    short = probe.submit('product turn', dict(
+        request_key=s.id('move-a-short'), action_id=s.id('move-a-short'), at=at + 2,
+        id=s.id('pile-a-bad'), portion=pile, position=s.id('bay-3'),
+        amounts=amounts(0, 0, 2999), baskets=[s.id('A')], witness='短斤尝试'))
+    assert short['decision'] == 'rejected' and short['reasons'] == ['BASKET_MOVE_MASS']
+    # Re-moving B, which already left the original pile, is likewise rejected.
+    gone = probe.submit('product turn', dict(
+        request_key=s.id('move-b-again'), action_id=s.id('move-b-again'), at=at + 2,
+        id=s.id('pile-b-bad'), portion=pile, position=s.id('bay-3'),
+        amounts=amounts(0, 0, 3000), baskets=[s.id('B')], witness='离场筐尝试'))
+    assert gone['decision'] == 'rejected' and gone['reasons'] == ['BASKET_NOT_AT_PILE']
+    # Both rejected probes left every material balance and basket ownership
+    # unchanged inside the isolated copy; the replayable ledger is never
+    # touched, so a repeated demo reaches the same decisions by reference.
+    assert probe.get('baskets', s.id('A'))['portion'] == pile
+    assert probe.get('baskets', s.id('B'))['portion'] == moved_b
+    assert totals(probe.get('portions', pile)['parts']) == amounts(0, 0, 9000)
+    # Actually move A to its own wind tunnel.
+    turn_a = s.do('move-a', 'product turn', at + 3, id=moved_a, portion=pile,
+                  position=s.id('bay-3'), amounts=amounts(0, 0, 3000),
+                  baskets=[s.id('A')], witness='整筐转运')
+    assert totals(turn_a['remainder']['parts']) == amounts(0, 0, 6000)
+    s.do('tunnel-a', 'tunnel register', at + 3, id=s.id('tunnel-a'),
+         position=s.id('bay-3'), temperature=30000)
+    s.authorize('run-a-blocked', moved_a, at + 4, at + 10, 'rejected',
+                  tunnel=s.id('tunnel-a'))
+    assert s.receipts['run-a-blocked']['reasons'] == ['BASKET_STRUCTURE_LIMIT']
+    group_a = baskets.group_of(s.ledger, s.ledger.get('portions', moved_a))
+    span_a = baskets.envelope(s.ledger, group_a['baskets'])
+    assert span_a['minimum'] == span_a['maximum'] == Fraction(7, 2)
+    # C and D stay in place with 8 L combined, exactly on the porosity floor.
+    s.do('tunnel-cd', 'tunnel register', at + 3, id=s.id('tunnel-cd'),
+         position=s.id('bay-1'), temperature=30000)
+    s.authorize('run-cd', pile, at + 4, at + 10, tunnel=s.id('tunnel-cd'))
+    evidence_cd = s.ledger.get('authorizations', s.id('run-cd'))['basket_evidence']
+    assert evidence_cd['volume_envelope']['minimum'] == Fraction(8)
+    # B's earlier authorization stays on the books unchanged.
+    assert s.ledger.get('authorizations', s.id('run-b'))['basket_evidence'] == evidence_b
+    return dict(span_a=span_a, evidence_b=evidence_b, evidence_cd=evidence_cd)
+
+
+def measure_fixture(s):
+    """One measurement station: side test versus joint fixture plans."""
+    at = 200
+    left_pile, right_pile = s.id('left-pile'), s.id('right-pile')
+    left_basket, right_basket = s.id('L'), s.id('R')
+    for pile_id, basket_id, position in (
+            (left_pile, left_basket, s.id('left-bay')),
+            (right_pile, right_basket, s.id('right-bay'))):
+        s.do('opening-' + basket_id, 'product register', at, id=pile_id, kind='pile',
+             source=s.id('source-' + basket_id), position=position,
+             amounts=amounts(0, 0, 3000), c='0.36', n='0.012', witness='开账称量',
+             basket_group=s.id('group-' + basket_id),
+             baskets=[dict(id=basket_id, mass=amounts(0, 0, 3000), volume=[3, 6],
+                           witness='筐体实称')])
+    # With only the shared total and per-basket [3, 6] bounds, each side could
+    # still be below 4 L, so the survey is restricted pending a measurement.
+    s.do('total', 'blend survey', at, 'restricted', id=s.id('total-survey'),
+         portion=left_pile,
+         readings=[dict(id=s.id('read-lr'), baskets=[left_basket, right_basket],
+                        volume=9, witness='两筐合计实测')], witness='跨堆读数')
+    sides = [dict(portion=left_pile, baskets=[left_basket]),
+             dict(portion=right_pile, baskets=[right_basket])]
+    plan = s.do('plan-side', 'product measure-plan', at, id=s.id('measure-side'),
+                sides=sides, threshold=4, policy='at_least_one', witness='复测派单')
+    assert plan['measure_task']['recommended'] == dict(
+        kind='side', side=left_pile, baskets=[left_basket])
+    joint_plan = s.do('plan-joint', 'product measure-plan', at, id=s.id('measure-joint'),
+                      sides=sides, threshold=4, policy='both', witness='复测派单')
+    assert joint_plan['measure_task']['recommended']['kind'] == 'joint'
+    return dict(plan=plan['measure_task'], joint_plan=joint_plan['measure_task'],
+                sides=sides)
+
+
+def measure_returns_fixture(s, scenario):
+    """Redeem the actual returns; scenario is 'pass' or 'split'."""
+    measure_fixture(s)
+    left_basket, right_basket = s.id('L'), s.id('R')
+    left_pile, right_pile = s.id('left-pile'), s.id('right-pile')
+    at = 201
+    if scenario == 'pass':
+        side_pass = s.do('side-pass', 'product measure', at, id=s.id('measure-side'),
+                         measurement=dict(kind='side', baskets=[left_basket], reached=True),
+                         witness='左侧达标回报')
+        # L >= 4 clears the left pile; R is still only bounded to [3, 5] and
+        # cannot be confirmed from this side reading alone.
+        assert [item['portion'] for item in side_pass['confirmations']
+                if item['decision'] == 'confirmed'] == [left_pile]
+        assert any(item['portion'] == right_pile and item['decision'] == 'not_confirmed'
+                   for item in side_pass['confirmations'])
+        joint_pass = s.do('joint-pass', 'product measure', at, id=s.id('measure-joint'),
+                          measurement=dict(kind='joint',
+                                           baskets=[left_basket, right_basket],
+                                           reached=True), witness='联检阳性回报')
+        assert {item['portion'] for item in joint_pass['confirmations']} == {
+            left_pile, right_pile}
+        return side_pass, joint_pass
+    side_fail = s.do('side-fail', 'product measure', at, id=s.id('measure-side'),
+                     measurement=dict(kind='side', baskets=[left_basket], reached=False),
+                     witness='左侧不足回报')
+    # L <= 4 leaves a possible 3 L volume (left not confirmed) while R is forced
+    # into [5, 6], so only the right pile is confirmed.
+    assert [item['portion'] for item in side_fail['confirmations']
+            if item['decision'] == 'confirmed'] == [right_pile]
+    assert any(item['portion'] == left_pile and item['decision'] == 'not_confirmed'
+               for item in side_fail['confirmations'])
+    joint_negative = s.do('joint-negative', 'product measure', at, 'restricted',
+                          id=s.id('measure-joint'), measurement=dict(
+                              kind='joint', baskets=[left_basket, right_basket],
+                              reached=False), witness='联检阴性回报')
+    assert joint_negative['measure_task']['opened'] == []
+    assert all(item['decision'] == 'not_confirmed'
+               for item in joint_negative['confirmations'])
+    return side_fail, joint_negative
+
+
 FIXTURES = {'blend': blend_fixture, 'tunnel': tunnel_fixture, 'product': product_fixture,
-            'return': return_fixture, 'linked': linked_fixture}
+            'return': return_fixture, 'linked': linked_fixture,
+            'basket': basket_fixture, 'measure': measure_fixture,
+            'measure-pass': lambda s: measure_returns_fixture(s, 'pass'),
+            'measure-split': lambda s: measure_returns_fixture(s, 'split')}
 
 
 def run(ledger, name):

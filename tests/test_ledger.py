@@ -9,7 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from fractions import Fraction
 
-from compost_ledger import aeration, audit, blend, fixtures, handling, maturity, model, store
+from compost_ledger import aeration, audit, baskets, blend, fixtures, handling, maturity, model, store
 from compost_ledger.__main__ import main
 from compost_ledger.fixtures import Shift, amounts
 from compost_ledger.store import Ledger
@@ -274,3 +274,118 @@ class LedgerTests(unittest.TestCase):
                           plan_id='plan', position='bay', witness='scale')
             self.assertFalse(actual['structure']['formula']['water_ok'])
             self.assertEqual(model.mass(db.get('portions', dry['id'])['parts']), 100)
+
+    def _water_baskets(self, db, name, ids, position='bay', per=3000):
+        s = Shift(db, name)
+        portion = f'{name}:pile'
+        rows = [dict(id=f'{name}:{k}', mass=amounts(0, 0, per), volume=[3, 6], witness='basket scale')
+                for k in ids]
+        result = db.submit('product register', dict(
+            request_key=f'{name}:open', action_id=f'{name}:open', at=0, id=portion, kind='pile',
+            source=f'{name}:source', position=position, amounts=amounts(0, 0, per * len(ids)),
+            c=0, n=0, witness='opening scale', basket_group=f'{name}:group', baskets=rows))
+        return s, portion, result
+
+    def test_basket_registration_validation(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            _, _, result = self._water_baskets(db, 'cap', list('ABCDEFG'))
+            self.assertEqual(result['reasons'], ['BASKET_GROUP_SIZE'])
+            data = dict(request_key='cap2', action_id='cap2', at=0, id='cap2:pile', kind='pile',
+                        source='cap2:src', position='bay', amounts=amounts(0, 0, 6001), c=0, n=0,
+                        witness='w', basket_group='cap2:g',
+                        baskets=[dict(id=f'cap2:{k}', mass=amounts(0, 0, 3000), volume=[3, 6],
+                                      witness='w') for k in 'AB'])
+            self.assertEqual(db.submit('product register', data)['reasons'], ['BASKET_MASS_MISMATCH'])
+            # A single-basket group at the matching mass is accepted.
+            _, _, ok = self._water_baskets(db, 'one', ['X'])
+            self.assertEqual(ok['decision'], 'accepted')
+
+    def test_infeasible_reading_is_rejected_and_evidence_kept(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            s, portion, _ = self._water_baskets(db, 'conf', ['A', 'B'])
+            good = s.do('r1', 'blend survey', id='conf:r1', portion=portion, readings=[
+                dict(id='conf:ab', baskets=['conf:A', 'conf:B'], volume=9, witness='w')])
+            self.assertIn('basket_structure', good)
+            bad = db.submit('blend survey', dict(
+                request_key='conf:bad', action_id='conf:bad', at=1, id='conf:bad-survey',
+                portion=portion, witness='w', readings=[
+                    dict(id='conf:a-alone', baskets=['conf:A'], volume=2, witness='w')]))
+            self.assertEqual(bad['reasons'], ['BASKET_EVIDENCE_CONFLICT'])
+            self.assertIsNone(db.get('basket_readings', 'conf:a-alone', False))
+            self.assertIsNotNone(baskets.envelope(db, ['conf:A', 'conf:B']))
+
+    def test_ordinary_turn_discards_basket_evidence_on_both_sides(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            s, portion, _ = self._water_baskets(db, 'ord', ['A', 'B'])
+            s.do('survey', 'blend survey', id='ord:s', portion=portion, readings=[
+                dict(id='ord:ab', baskets=['ord:A', 'ord:B'], volume=9, witness='w')])
+            turned = s.do('turn', 'product turn', 1, id='ord:turned', portion=portion,
+                          position='other-bay', amounts=amounts(0, 0, 3000), witness='w')
+            for pid in (portion, 'ord:turned'):
+                self.assertIsNone(baskets.group_of(db, db.get('portions', pid)))
+            self.assertIsNone(turned['portion']['basket_group'])
+
+    def test_composition_change_invalidates_basket_evidence(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            s, portion, _ = self._water_baskets(db, 'inv', ['A'])
+            s.do('survey', 'blend survey', id='inv:s', portion=portion, readings=[
+                dict(id='inv:a', baskets=['inv:A'], volume=4, witness='w')])
+            s.screen('screen', portion, 1, amounts(0, 0, 1000),
+                     amounts(0, 0, 1000), amounts(0, 0, 1000))
+            self.assertIsNone(db.get('portions', portion)['basket_group'])
+
+    def test_negative_joint_is_a_disjunction_not_double_failure(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            s, left, _ = self._water_baskets(db, 'joint', ['L'])
+            db.submit('product register', dict(
+                request_key='joint:open-r', action_id='joint:open-r', at=0, id='joint:right',
+                kind='pile', source='joint:src-r', position='right-bay',
+                amounts=amounts(0, 0, 3000), c=0, n=0, witness='w',
+                basket_group='joint:group-r',
+                baskets=[dict(id='joint:R', mass=amounts(0, 0, 3000), volume=[3, 6],
+                              witness='w')]))
+            total = s.do('total', 'blend survey', 0, 'restricted', id='joint:total', portion=left,
+                         readings=[dict(id='joint:lr', baskets=['joint:L', 'joint:R'],
+                                        volume=9, witness='w')])
+            self.assertEqual(total['basket_structure']['reasons'], ['BASKET_VOLUME_POSSIBLE_LIMIT'])
+            reading = dict(id='joint:neg', kind='joint', baskets=['joint:L', 'joint:R'],
+                           reached=False, threshold=Fraction(4), at=1, witness='w')
+            self.assertTrue(baskets.check_reading(db, reading))
+            self.assertEqual(len(baskets.joint_failure_clauses(reading)), 2)
+            span = baskets.envelope(db, ['joint:L', 'joint:R'], [reading])
+            self.assertTrue(span['branches'])
+
+    def test_side_failure_proves_the_other_side_via_shared_total(self):
+        with Ledger(':memory:') as db:
+            db.init()
+            s, left, _ = self._water_baskets(db, 'side', ['L'])
+            right = 'side:right'
+            db.submit('product register', dict(
+                request_key='side:open-r', action_id='side:open-r', at=0, id=right,
+                kind='pile', source='side:src-r', position='right-bay',
+                amounts=amounts(0, 0, 3000), c=0, n=0, witness='w',
+                basket_group='side:group-r',
+                baskets=[dict(id='side:R', mass=amounts(0, 0, 3000), volume=[3, 6],
+                              witness='w')]))
+            s.do('total', 'blend survey', 0, 'restricted', id='side:total', portion=left,
+                 readings=[dict(id='side:lr', baskets=['side:L', 'side:R'],
+                                volume=9, witness='w')])
+            s.do('plan', 'product measure-plan', id='side:task',
+                 sides=[dict(portion=left, baskets=['side:L']),
+                        dict(portion=right, baskets=['side:R'])],
+                 threshold=4, policy='at_least_one', witness='dispatch')
+            result = s.do('fail', 'product measure', 1, id='side:task',
+                          measurement=dict(kind='side', baskets=['side:L'], reached=False),
+                          witness='left short')
+            confirmed = [c['portion'] for c in result['confirmations']
+                         if c['decision'] == 'confirmed']
+            self.assertEqual(confirmed, [right])
+            # The posted reading is a one-sided inequality, not an equality.
+            row = db.get('basket_readings', 'side:fail')
+            self.assertEqual(row['kind'], 'side')
+            self.assertFalse(row['reached'])

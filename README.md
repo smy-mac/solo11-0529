@@ -11,7 +11,7 @@ python3 -B -m compost_ledger --db "$ledger_dir/shift.sqlite" audit
 python3 -B -m unittest
 ```
 
-`fixture blend`、`fixture tunnel`、`fixture product` 可分别在新库独立办理。`fixture linked` 走补料、翻堆、通风和出场，`fixture return` 走筛上返料回配。`demo` 办理全部夹具并展示各步回执和审计。夹具使用固定身份，重复运行会复用原回执。`init` 只建立表；登记进料或独立期初份额才会入量。期初凭证 `source` 全场唯一。
+`fixture blend`、`fixture tunnel`、`fixture product` 可分别在新库独立办理。`fixture linked` 走补料、翻堆、通风和出场，`fixture return` 走筛上返料回配，`fixture basket` 复做四筐交班（搬 B 开风、再搬 A、C+D 留场），`fixture measure`、`fixture measure-pass`、`fixture measure-split` 复做复测派单与两种实测回报。`demo` 办理全部夹具并展示各步回执和审计。夹具使用固定身份，重复运行会复用原回执。`init` 只建立表；登记进料或独立期初份额才会入量。期初凭证 `source` 全场唯一。
 
 ## 输入和回执
 
@@ -47,8 +47,10 @@ python3 -B -m unittest
 
 | 命令 | 字段 |
 | --- | --- |
-| `product register` | `id, kind, source, position, amounts, c, n, witness`，`kind` 为 `pile` 或 `product`。|
-| `product turn` | `id, portion, position, amounts, witness`，可用 `source_amounts` 按来源给向量，或 `plan: true` 登记计划。|
+| `product register` | `id, kind, source, position, amounts, c, n, witness`，`kind` 为 `pile` 或 `product`。带 `baskets` 时另给 `basket_group` 与至多六只筐，每只筐给 `id, mass, volume:[下界,上界], witness`，筐组合计质量须与该单一来源堆料逐分量相符。|
+| `product turn` | `id, portion, position, amounts, witness`，可用 `source_amounts` 按来源给向量，或 `plan: true` 登记计划。整筐移堆改给 `baskets:[筐号...]`，`amounts` 为所列整筐称量合计，须逐分量恰好相等。|
+| `product measure-plan` | `id, sides, threshold, policy, witness`。`sides` 为两个 `{portion, baskets}`，`policy` 为 `at_least_one`（派单筐侧测）或 `both`（派联检治具）。|
+| `product measure` | `id, measurement, witness`，实测回报。`measurement.kind` 须与派单一致（`side` 或 `joint`），回报后按同一套筐证据重新裁决候选堆位。|
 | `product screen` | `id`（工次）、`portion, outputs`，可选 `input`。`outputs` 的 `product, return, loss` 均给质量向量与 `witness`，可指定 `id, position`。有损失填 `loss_reason`。更正填 `corrects`（上次争议实作编号），使用原工次。|
 | `product observe` | `id, portion, generation, observed, temperature, ambient, witness`。|
 | `product test` | `id, portion, generation, observed, respiration, foreign, witness`。可附 `observations` 数组，同时登记测温。化验见证独立于实作见证。|
@@ -56,6 +58,15 @@ python3 -B -m unittest
 | `product withdraw-test` | `evidence`（检测编号）、`witness`。|
 
 翻堆后的旧堆余料和新堆分别复测。筛分争议锁定原份额，闭合修正才生成各去向。成品检测依据两条适用的温度观察、呼吸活性及异物率。出场改变余料世代；后续放行使用当前世代证据。撤检冻结相关现存量并保留既交付去向。返料和返工份额可按现存质量参加重新配料。
+
+### 硬框筐与体积证据
+
+硬框筐在搬运中不松料、不压实，筐体体积在整筐移堆间保持不变。登记时每只筐只有松散的总体积上下界，精确体积由 `blend survey` 的合计读数恢复：一次可登记多笔读数，允许覆盖交叠筐组；读数是筐体积的固定等式，登记前用仓内精确线性规划（`compost_ledger/baskets.py` 的两阶段单纯形，全部 `Fraction` 运算）校验整组系统仍可行，无解则整笔退回，此前证据与已签实绩不动。
+
+- 整筐移堆只移动 `baskets` 显式列出的筐；计划态只登记拟移筐，实作才交接筐号并核对 `amounts` 恰好等于所列整筐称量合计。少一克、重搬已离场的筐都被拒绝，两堆物料与筐归属不变。读数随筐在两个堆位间继续有效，评估某一堆位时取通过读数相连的整个筐组件作变量，只对本堆筐子集求体积包络。
+- 普通翻堆和其他改变堆料组成的实作（筛分、出场等）会清空 `basket_group`，旧读数不能再作为任一新堆的结构凭据。
+- `tunnel authorize` 对带筐堆不再要求单点实测体积，而是在所有与读数相容的体积下核对当班的体积与孔隙门槛：体积包络的最小值须越过门槛下界、最大值不越上界。证据冲突（系统无解）与“体积确实可能不达标”（包络内存在不过门槛的体积）以不同原因区分；回执与授权行都记录支撑读数、现存筐、单筐界和包络。单筐界仅供交班人查看，不能单凭它判定一组筐的体积。
+- 复测派单：`at_least_one` 原则下派单筐侧测，达标即开本侧、不足则借合计读数证明另一侧；`both` 原则下派联检，阳性可同时放行两侧。联检阴性是“至少一侧不足”的析取，绝不记成两侧都不足，也不凭派单建议本身开风——实测回报后对每个候选堆位重跑同一套资格裁决。
 
 ## 查账
 

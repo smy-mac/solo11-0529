@@ -9,7 +9,7 @@ from .store import Ledger, Rejected, TABLES, dump
 
 GROUPS = dict(blend='register plan charge survey',
               tunnel='register authorize settle observe reconcile-water',
-              product='register turn screen observe test dispatch withdraw-test')
+              product='register turn screen observe test dispatch withdraw-test measure-plan measure')
 
 
 def parser():
@@ -19,7 +19,8 @@ def parser():
     groups.add_parser('init')
     groups.add_parser('demo')
     fixture = groups.add_parser('fixture')
-    fixture.add_argument('name', choices=[*GROUPS, 'linked', 'return'])
+    fixture.add_argument('name', choices=[*GROUPS, 'linked', 'return', 'basket', 'measure',
+                                          'measure-pass', 'measure-split'])
     check = groups.add_parser('audit')
     check.add_argument('--as-of', type=int)
     for name, commands in GROUPS.items():

@@ -9,7 +9,8 @@ TABLES = '''configurations openings portions feed_lots blend_batches blend_plans
 structure_surveys tunnels authorizations aeration_intervals oxygen_readings
 heat_moisture_balances gas_entries exhaust_water disputes turning_receipts
 turning_plans screening_lots temperature_observations maturity_tests
-product_dispatches withdrawals portion_entries'''.split()
+product_dispatches withdrawals portion_entries basket_groups baskets
+basket_readings measure_tasks'''.split()
 
 
 class Rejected(ValueError):
@@ -121,7 +122,7 @@ class Ledger:
             self.fault(table)
 
     def submit(self, command, data):
-        from . import blend, aeration, maturity
+        from . import blend, aeration, maturity, handling
         try:
             require(isinstance(data, dict), 'EXPECTED_OBJECT')
             key = text(data.get('request_key'))
@@ -129,7 +130,7 @@ class Ledger:
             with self.transaction():
                 return self._submit(command, data, key, normalized,
                                     {**blend.COMMANDS, **aeration.COMMANDS,
-                                     **maturity.COMMANDS})
+                                     **maturity.COMMANDS, **handling.COMMANDS})
         except Rejected as error:
             return {'request_key': data.get('request_key') if isinstance(data, dict) else None,
                     'decision': 'rejected', 'reasons': [str(error)]}
@@ -149,11 +150,11 @@ class Ledger:
         self.db.execute('SAVEPOINT business')
         action = data.get('action_id')
         version = None
+        prior = None
         try:
             check_json(data)
             if command in ACTUAL and not (command == 'product turn' and data.get('plan') is True):
                 text(action)
-            prior = None
             if action is not None:
                 text(action)
                 prior = self.db.execute('''SELECT r.seq,r.command,r.body,r.receipt
@@ -200,4 +201,5 @@ class Ledger:
 
 
 ACTUAL = {'blend charge', 'product turn', 'product screen', 'tunnel settle',
-          'tunnel reconcile-water', 'product dispatch', 'product withdraw-test'}
+          'tunnel reconcile-water', 'product dispatch', 'product withdraw-test',
+          'product measure'}

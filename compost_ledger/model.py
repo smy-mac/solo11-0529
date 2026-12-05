@@ -108,6 +108,7 @@ def make_portion(ledger, data, kind, parts, **extra):
     p = dict(id=text(data['id']), kind=kind, parts=parts, at=data['at'], formed=data['at'],
              position=text(data['position']), generation=1, survey=None, test=None,
              occupied=None, locked=None, water_pending=None, frozen=False,
+             basket_group=extra.pop('basket_group', None),
              witness=text(data['witness']), **extra)
     write_portion(ledger, p)
     return p
@@ -131,6 +132,10 @@ def update(ledger, p, at, parts=None, renew=False, **extra):
         result['parts'] = parts
     if renew:
         result.update(generation=p['generation'] + 1, formed=at, survey=None, test=None)
+        if 'basket_group' not in extra:
+            # Any composition-changing rebuild loses the rigid-basket evidence
+            # unless the handler explicitly carries a live basket group across.
+            result['basket_group'] = None
     write_portion(ledger, result, p)
     return result
 

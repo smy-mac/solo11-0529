@@ -1,5 +1,6 @@
 from fractions import Fraction
 
+from . import baskets
 from .model import (config_register, inside, make_portion, mass, merge, opening,
                     proportional, ready, totals, update, vector)
 from .store import number, require, second, text
@@ -104,10 +105,50 @@ def formula_reasons(mix):
             if not valid]
 
 
+def basket_survey(ledger, data, config, p):
+    """Register aggregate volume readings over the pile's rigid baskets.
+
+    One request may carry several readings over overlapping basket groups.
+    Each reading is a fixed-volume equality; if the whole set would become
+    infeasible the request is rejected before anything is posted, leaving the
+    previously usable evidence and issued facts untouched.
+    """
+    group = baskets.group_of(ledger, p)
+    require(group is not None, 'BASKET_GROUP_REQUIRED')
+    entries = data['readings']
+    require(isinstance(entries, list) and entries, 'BASKET_READINGS')
+    staged = []
+    for entry in entries:
+        basket_ids = [text(basket_id) for basket_id in entry['baskets']]
+        require(basket_ids and len(basket_ids) == len(set(basket_ids)), 'BASKET_LIST')
+        # Every basket named in a reading must exist and still be at the pile
+        # position it was carried to; readings may span baskets on different
+        # piles as long as each basket is where its current portion sits.
+        for basket_id in basket_ids:
+            basket = ledger.get('baskets', basket_id)
+            owner = ledger.get('portions', basket['portion'])
+            require(owner['position'] is not None, 'BASKET_NOT_AT_PILE')
+        reading = dict(id=text(entry['id']), kind='sum', portion=p['id'],
+                       group=group['id'], baskets=sorted(basket_ids),
+                       volume=baskets.number_volume(entry['volume']),
+                       at=data['at'], witness=text(entry['witness']),
+                       threshold=None, reached=None)
+        require(ledger.get('basket_readings', reading['id'], False) is None,
+                'DUPLICATE_BASKET_READING')
+        require(baskets.check_reading(ledger, reading), 'BASKET_EVIDENCE_CONFLICT')
+        staged.append(reading)
+    for reading in staged:
+        ledger.put('basket_readings', reading['id'], reading)
+    evidence = basket_evidence(ledger, p, config)
+    return {'basket_structure': evidence}, evidence['reasons']
+
+
 def survey(ledger, data, config):
     p = ledger.get('portions', data['portion'])
     ready(p, data['at'])
     require(mass(p['parts']) > 0, 'EMPTY_PORTION')
+    if 'readings' in data:
+        return basket_survey(ledger, data, config, p)
     require(second(data.get('generation', p['generation'])) == p['generation'], 'STALE_GENERATION')
     form = structure(p['parts'], volume_input(data), config)
     mix = formula(p['parts'], config)
@@ -125,12 +166,75 @@ def survey(ledger, data, config):
     return {'structure': row}, reasons
 
 
+def occupied_volume(parts, config):
+    weight = totals(parts)
+    return ((weight['b'] + weight['i']) / config['dry_density']
+            + weight['w'] / config['water_density'])
+
+
+def volume_limits(config, parts):
+    """Closed volume window satisfying both the volume and porosity rules.
+
+    Porosity ``phi = 1 - occupied / V`` rises with V, so the porosity floor
+    gives a volume floor ``V >= occupied / (1 - phi_low)`` while the porosity
+    ceiling gives a finite cap only when ``phi_high < 1``.
+    """
+    occupied = occupied_volume(parts, config)
+    porosity_low, porosity_high = config['porosity']
+    window_low = occupied / (1 - porosity_low)
+    window_high = occupied / (1 - porosity_high) if porosity_high < 1 else None
+    high = config['volume'][1] if window_high is None else min(config['volume'][1], window_high)
+    return max(config['volume'][0], window_low), high
+
+
+def basket_evidence(ledger, p, config, extra_readings=()):
+    """Assemble the evidence and evaluate every volume still compatible with it."""
+    group = baskets.group_of(ledger, p)
+    summary = baskets.volume_evidence(ledger, group)
+    occupied = occupied_volume(p['parts'], config)
+    live = set(group['baskets'])
+    negative_joints = [row for row in ledger.rows('basket_readings').values()
+                       if row['kind'] == 'joint' and not row['reached']
+                       and set(row['baskets']) & live]
+    span = baskets.envelope(ledger, group['baskets'], negative_joints)
+    require(span is not None, 'BASKET_EVIDENCE_CONFLICT')
+    low, high = volume_limits(config, p['parts'])
+    mix = formula(p['parts'], config)
+    reasons = formula_reasons(mix)
+    # Rigid baskets may carry a single-source skeleton with no nitrogen at all;
+    # there is then no C/N ratio to evaluate, so only the water rule applies.
+    if 'CN' in reasons and mix['nitrogen'] == 0:
+        reasons.remove('CN')
+    # Authorization needs the thresholds to hold for EVERY volume still
+    # compatible with the evidence: the envelope minimum must clear the lower
+    # limit and its maximum must stay within the upper limit.
+    if span['minimum'] < low or span['maximum'] > high:
+        reasons.append('BASKET_VOLUME_POSSIBLE_LIMIT')
+    # Negative joint measurements are disjunctions: every feasible branch is a
+    # possible real state, and the threshold must hold in all of them.
+    if any(branch[0] < low or branch[1] > high for branch in span['branches']):
+        reasons.append('BASKET_VOLUME_POSSIBLE_LIMIT')
+    summary.update(dict(version=config['id'], generation=p['generation'],
+                        occupied_volume=occupied, required_volume=[low, high],
+                        volume_envelope=dict(minimum=span['minimum'], maximum=span['maximum'],
+                                             branches=span['branches']),
+                        negative_joints=[row['id'] for row in negative_joints],
+                        reasons=reasons))
+    return summary
+
+
 def qualify(ledger, p, config):
+    group = baskets.group_of(ledger, p)
+    if group is not None:
+        evidence = basket_evidence(ledger, p, config)
+        require(not evidence['reasons'], 'BASKET_STRUCTURE_LIMIT')
+        return evidence
     require(p['survey'], 'STRUCTURE_REQUIRED')
     row = ledger.get('structure_surveys', p['survey'])
     require(row['generation'] == p['generation'] and row['version'] == config['id'], 'STALE_STRUCTURE')
     require(row['feasible'] and row['volume_ok'] and row['porosity_ok'], 'STRUCTURE_LIMIT')
     require(not formula_reasons(formula(p['parts'], config)), 'FORMULA_LIMIT')
+    return None
 
 
 COMMANDS = {'blend register': register, 'blend plan': plan, 'blend charge': charge, 'blend survey': survey}

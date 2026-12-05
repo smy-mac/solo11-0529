@@ -43,7 +43,7 @@ def authorize(ledger, data, config):
     config_at_start = ledger.config(start)
     require(config['id'] == config_at_start['id'] and not any(start < c['effective'] < end
             for c in ledger.rows('configurations').values()), 'SPLIT_AT_CONFIGURATION')
-    qualify(ledger, p, config)
+    basket_evidence = qualify(ledger, p, config)
     require(not temperature_limits(t['temperature'], config), 'TEMPERATURE_RESTRICTED')
     recovery = data.get('recovery', False)
     require(type(recovery) is bool, 'INVALID_RECOVERY')
@@ -51,7 +51,8 @@ def authorize(ledger, data, config):
     witness = text(data['witness'])
     row = dict(id=data['id'], tunnel=t['id'], portion=p['id'], start=start, end=end,
                recovery=recovery, version=config['id'], witness=witness,
-               generation=p['generation'], settled=False)
+               generation=p['generation'], settled=False,
+               basket_evidence=basket_evidence)
     ledger.put('authorizations', data['id'], row)
     update(ledger, p, start, occupied=data['id'])
     ledger.put('tunnels', t['id'], dict(t, occupied=data['id'], load=p['id'], at=start), True)
