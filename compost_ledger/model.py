@@ -8,7 +8,8 @@ DEFAULT = dict(id='default', effective=0, water=[0, 1], cn=[0, 100], volume=[0, 
                porosity=[Fraction(1, 4), 1], dry_density=1000, water_density=1000,
                oxygen_rate=Fraction(1, 2), oxygen_min=5, heat_rate=3, latent=2,
                capacity=3, temperature=[0, 80000], respiration=2, spacing=60,
-               temperature_band=1000, foreign_a=Fraction(1, 100), foreign_b=Fraction(3, 100))
+               temperature_band=1000, foreign_a=Fraction(1, 100), foreign_b=Fraction(3, 100),
+               treatment_temperature=55000, treatment_seconds=3600)
 
 
 def temperature(value):
@@ -39,9 +40,14 @@ def config_register(ledger, data):
             config[key] = limits
         elif key == 'spacing':
             config[key] = second(value)
+        elif key == 'treatment_seconds':
+            config[key] = second(value)
+        elif key == 'treatment_temperature':
+            config[key] = temperature(value)
         else:
             config[key] = number(value, high=1 if key.startswith('foreign_') else 10**12)
-    require(all(config[k] > 0 for k in ('dry_density', 'water_density', 'oxygen_rate', 'capacity')),
+    require(all(config[k] > 0 for k in ('dry_density', 'water_density', 'oxygen_rate',
+                                        'capacity', 'treatment_seconds')),
             'NONPOSITIVE_RULE')
     require(config['foreign_a'] <= config['foreign_b'], 'INVALID_INTERVAL')
     ledger.put('configurations', rule_id, config)
@@ -93,7 +99,7 @@ def proportional(parts, weight):
     return split(parts, {k: v * weight / total for k, v in totals(parts).items()})
 
 
-def opening(ledger, data, kind, amounts):
+def opening(ledger, data, kind, amounts, **extra):
     source = text(data['source'])
     c, n = (number(data[k], high=1) for k in ('c', 'n'))
     require(c + n <= 1, 'CARBON_NITROGEN_SUM')
@@ -101,14 +107,16 @@ def opening(ledger, data, kind, amounts):
     parts = {source: dict(amounts, c=c, n=n)}
     ledger.put('openings', source, dict(id=data['id'], kind=kind, parts=parts, at=data['at'],
                                        witness=text(data['witness'])))
-    return make_portion(ledger, data, kind, parts)
+    return make_portion(ledger, data, kind, parts, **extra)
 
 
 def make_portion(ledger, data, kind, parts, **extra):
     p = dict(id=text(data['id']), kind=kind, parts=parts, at=data['at'], formed=data['at'],
              position=text(data['position']), generation=1, survey=None, test=None,
              occupied=None, locked=None, water_pending=None, frozen=False,
-             witness=text(data['witness']), **extra)
+             treatment=False, heat_epoch=0, screened_epoch=None,
+             witness=text(data['witness']))
+    p.update(extra)
     write_portion(ledger, p)
     return p
 

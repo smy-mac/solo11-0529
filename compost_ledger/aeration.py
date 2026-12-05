@@ -1,7 +1,128 @@
+from itertools import product
+
 from .blend import qualify, survey
 from .model import (config_register, merge, opening, ready, split, temperature,
                     totals, update, vector)
 from .store import number, require, second, text
+
+
+def _offset(value):
+    require(type(value) is int and -10**12 <= value <= 10**12, 'INVALID_OFFSET')
+    return value
+
+
+def _merge_spans(spans):
+    merged = []
+    for low, high in sorted(spans):
+        if merged and low <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], high)
+        else:
+            merged.append([low, high])
+    return merged
+
+
+def _validate_fragments(data, segment):
+    entries = data.get('fragments', [])
+    require(isinstance(entries, list), 'INVALID_FRAGMENTS')
+    rows, names = [], set()
+    for entry in entries:
+        recorder = text(entry['recorder'])
+        require(recorder not in names, 'DUPLICATE_RECORDER')
+        names.add(recorder)
+        start, end = second(entry['start']), second(entry['end'])
+        require(start < end, 'INTERVAL_TIME')
+        rows.append(dict(id=text(entry.get('id', f"{segment['id']}:{recorder}")),
+                         segment=segment['id'], recorder=recorder, start=start, end=end,
+                         minimum=temperature(entry['minimum']),
+                         witness=text(entry['witness'])))
+    return rows
+
+
+def _validate_pings(data, recorders):
+    entries = data.get('pings', [])
+    require(isinstance(entries, list), 'INVALID_PINGS')
+    rows = []
+    for entry in entries:
+        readings = entry.get('readings')
+        require(isinstance(readings, dict) and len(readings) == 2, 'INVALID_PING')
+        names = sorted(readings)
+        require(set(names) <= recorders, 'UNKNOWN_RECORDER')
+        rows.append(dict(readings={name: second(readings[name]) for name in names},
+                         witness=text(entry['witness']), id=text(entry.get('id', 'ping'))))
+    return rows
+
+
+def _relations(recorders, candidates, pings, fragments, intervals, threshold):
+    require(len(recorders) <= 6, 'TOO_MANY_RECORDERS')
+    require(all(0 < len(candidates[key]) <= 3 for key in recorders), 'TOO_MANY_OFFSETS')
+    result = []
+    for values in product(*(sorted(candidates[key]) for key in recorders)):
+        clocks = dict(zip(recorders, values))
+        if not all(clocks[first] + row['readings'][first] ==
+                   clocks[other] + row['readings'][other]
+                   for row in pings for first, other in [sorted(row['readings'])]):
+            continue
+        spans = []
+        for fragment in fragments:
+            if fragment['minimum'] < threshold:
+                continue
+            interval = intervals[fragment['segment']]
+            low = max(fragment['start'] + clocks[fragment['recorder']], interval['start'])
+            high = min(fragment['end'] + clocks[fragment['recorder']], interval['end'])
+            if high > low:
+                spans.append([low, high])
+        windows = _merge_spans(spans)
+        result.append(dict(offsets=clocks, windows=windows,
+                           longest=max((high - low for low, high in windows), default=0)))
+    return result
+
+
+def treat(ledger, data, config):
+    portion = ledger.get('portions', data['portion'])
+    require(portion['treatment'], 'TREATMENT_NOT_ENABLED')
+    require(data['at'] >= portion['at'], 'PHYSICAL_HISTORY')
+    text(data['witness'])
+    claim = data['claim']
+    threshold, required = temperature(claim['temperature']), second(claim['seconds'])
+    require(threshold == config['treatment_temperature'] and
+            required == config['treatment_seconds'], 'TREATMENT_RULE_MISMATCH')
+    entries = data.get('fragments', [])
+    require(isinstance(entries, list) and entries, 'TREATMENT_EVIDENCE_MISSING')
+    fragments, intervals, candidates, recorders = [], {}, {}, set()
+    for entry in entries:
+        fragment = ledger.get('heat_fragments', text(entry['fragment']))
+        interval = ledger.get('aeration_intervals', fragment['segment'])
+        require(interval['portion'] == portion['id'] and
+                interval.get('heat_epoch', 0) == portion['heat_epoch'], 'STALE_HEAT_EVIDENCE')
+        additions = [_offset(value) for value in entry.get('offsets', [])]
+        require(additions, 'MISSING_OFFSETS')
+        prior = candidates.get(fragment['recorder'])
+        require(prior is None or prior == set(additions), 'CONFLICTING_OFFSETS')
+        candidates[fragment['recorder']] = set(additions)
+        recorders.add(fragment['recorder'])
+        intervals.setdefault(fragment['segment'], interval)
+        if fragment not in fragments:
+            fragments.append(fragment)
+    pings = _validate_pings(data, recorders)
+    relations = _relations(sorted(recorders), candidates, pings, fragments, intervals, threshold)
+    required_certificate = dict(portion=portion['id'], epoch=portion['heat_epoch'],
+                                generation=portion['generation'], at=data['at'],
+                                threshold=threshold, seconds=required,
+                                fragments=[fragment['id'] for fragment in fragments],
+                                pings=pings, relations=relations,
+                                signature='conditional', witness=data['witness'])
+    if not relations:
+        certificate = dict(required_certificate, status='conflict')
+        reasons = ['TREATMENT_CONFLICT']
+    elif any(relation['longest'] < required for relation in relations):
+        certificate = dict(required_certificate, status='insufficient')
+        reasons = ['TREATMENT_INSUFFICIENT']
+    else:
+        certificate = dict(required_certificate, status='conditional')
+        reasons = []
+    name = text(data.get('action_id') or data['request_key'])
+    ledger.put('heat_certificates', name, dict(certificate, id=name))
+    return {'certificate': dict(certificate, id=name)}, reasons
 
 
 def register(ledger, data, config):
@@ -14,7 +135,9 @@ def register(ledger, data, config):
     require(type(row['interlock']) is bool, 'INVALID_INTERLOCK')
     if 'load' in data:
         load = dict(data['load'], at=data['at'], position=row['position'])
-        p = opening(ledger, load, 'bench', vector(load['amounts']))
+        treatment = load.pop('treatment', False)
+        require(type(treatment) is bool, 'INVALID_TREATMENT')
+        p = opening(ledger, load, 'bench', vector(load['amounts']), treatment=treatment)
         row['load'] = p['id']
         if 'volume' in load:
             survey(ledger, dict(load, id=tunnel_id + ':opening', portion=p['id']), config)
@@ -152,6 +275,7 @@ def settle(ledger, data, config):
     require(status in {'complete', 'interrupted'} and (status == 'interrupted' or at == segment['end']),
             'INVALID_SEGMENT_STATUS')
     air, energy, loss = (number(data[k]) for k in ('air', 'energy', 'heat_loss'))
+    fragments = _validate_fragments(data, segment)
     reaction, reasons = oxygen(ledger, data, segment, air, config, p)
     d = reaction['confirmed']
     parts = {s: row.copy() for s, row in p['parts'].items()}
@@ -171,10 +295,15 @@ def settle(ledger, data, config):
         reasons.append('INTERRUPTED')
     reasons.extend(temperature_limits(temp, config))
     row = dict(segment, end=at, status=status, air=air, energy=energy, oxygen=reaction,
-               actual_witness=witness, reasons=reasons, settled=True)
+               actual_witness=witness, reasons=reasons, settled=True,
+               heat_epoch=p['heat_epoch'],
+               fragments=[item['id'] for item in fragments],
+               fragment_seconds=sum(item['end'] - item['start'] for item in fragments))
     balance = dict(water=legs, release=release, latent=latent, loss=loss, net=net,
                    delta=delta, old_temperature=t['temperature'], temperature=temp)
     ledger.put('aeration_intervals', segment['id'], row)
+    for item in fragments:
+        ledger.put('heat_fragments', item['id'], item)
     ledger.put('heat_moisture_balances', segment['id'], balance)
     ledger.put('authorizations', segment['id'], dict(segment, settled=True), True)
     updated = update(ledger, p, at, parts, renew=parts != p['parts'], occupied=None,
@@ -233,4 +362,5 @@ def observe(ledger, data, config):
 
 
 COMMANDS = {'tunnel register': register, 'tunnel authorize': authorize, 'tunnel settle': settle,
-            'tunnel observe': observe, 'tunnel reconcile-water': reconcile}
+            'tunnel observe': observe, 'tunnel reconcile-water': reconcile,
+            'tunnel treat': treat}

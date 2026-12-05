@@ -274,3 +274,134 @@ class LedgerTests(unittest.TestCase):
                           plan_id='plan', position='bay', witness='scale')
             self.assertFalse(actual['structure']['formula']['water_ok'])
             self.assertEqual(model.mass(db.get('portions', dry['id'])['parts']), 100)
+
+    def test_treatment_gate_keeps_certificate_after_first_screen(self):
+        """First screen consumes part of a treated heap; the remainder must still
+        be openable on the same keyed certificate even though its generation moved."""
+        with Ledger(self.path) as db:
+            fixtures.treatment_fixture(Shift(db, 'treatment'))
+            heap = db.get('portions', 'treatment:kept:load')
+            self.assertEqual(heap['generation'], 5)
+            lot = db.get('screening_lots', 'treatment:kept:screen-part')
+            self.assertEqual(lot['epoch'], 0)
+            self.assertEqual(lot['signature'], 'conditional')
+            self.assertEqual(lot['certificates'], ['treatment:kept:cert'])
+            again = db.get('screening_lots', 'treatment:kept:screen-again')
+            self.assertEqual(again['signature'], 'inherited')
+            self.assertEqual(again['certificates'], ['treatment:kept:cert'])
+            self.assertEqual(audit.audit(db)['differences'], [])
+
+    def test_turn_reopens_both_fresh_piles(self):
+        """A real turn leaves a remainder and a new pile; both need fresh evidence,
+        while a planned turnaround stays inert."""
+        with Ledger(self.path) as db:
+            fixtures.treatment_fixture(Shift(db, 'treatment'))
+            turned = db.get('portions', 'treatment:kept:turned')
+            left = db.get('portions', 'treatment:kept:load')
+            self.assertEqual((turned['heat_epoch'], left['heat_epoch']), (1, 1))
+            self.assertEqual(turned['generation'], 1)
+            self.assertEqual(left['generation'], 5)
+            self.assertEqual(left['screened_epoch'], None)
+            self.assertTrue(db.get('turning_plans', 'treatment:kept:planned', False))
+            self.assertEqual(sorted(db.rows('turning_receipts')), ['treatment:kept:turn'])
+            self.assertEqual(audit.audit(db)['differences'], [])
+
+    def test_treatment_conflict_and_cut_are_not_unconditional_passes(self):
+        with Ledger(self.path) as db:
+            fixture = fixtures.treatment_fixture(Shift(db, 'case'))
+            self.assertEqual(min(item['longest'] for item in
+                                 fixture['noping']['relations']), 2)
+            self.assertEqual(fixture['cut']['relations'][1]['windows'], [[4, 7]])
+            self.assertEqual(fixture['cut']['status'], 'insufficient')
+            self.assertEqual(fixture['noping']['status'], 'insufficient')
+
+    def test_conflicting_pings_yield_clock_conflict(self):
+        with Ledger(self.path) as db:
+            s = Shift(db, 'conflict')
+            s.do('rules', 'tunnel register', 0, id=s.id('rules'),
+                  rules=dict(treatment_temperature=55000, treatment_seconds=2))
+            s.tunnel('bay', 0, load=dict(id='load', source='opening', volume=2,
+                     amounts=amounts(600, 180, 700), c='0.36', n='0.012',
+                     witness='台架秤', treatment=True))
+            s.authorize('run', 'load', 0, 8)
+            s.settle('wind', 'run', 8, 20,
+                     fragments=[dict(recorder='A', start=0, end=2, minimum=56000, witness='a'),
+                                 dict(recorder='B', start=2, end=4, minimum=56000, witness='b')])
+            pieces = [dict(fragment=s.id('run') + ':A', offsets=[0, 4]),
+                      dict(fragment=s.id('run') + ':B', offsets=[0, 4])]
+            result = s.do('conflict-cert', 'tunnel treat', 8, 'restricted', portion='load',
+                          claim=dict(temperature=55000, seconds=2), fragments=pieces,
+                          pings=[dict(readings=dict(A=0, B=1), witness='相互打点')],
+                          witness='见证员')
+            certificate = result['certificate']
+            self.assertEqual(certificate['status'], 'conflict')
+            self.assertEqual(certificate['relations'], [])
+            self.assertEqual(s.receipts['conflict-cert']['reasons'], ['TREATMENT_CONFLICT'])
+
+    def test_treatment_rule_and_boundaries(self):
+        with Ledger(self.path) as db:
+            s = Shift(db, 'bounds')
+            s.do('rules', 'tunnel register', 0, id=s.id('rules'),
+                  rules=dict(treatment_temperature=55000, treatment_seconds=2))
+            self.assertEqual(db.submit('tunnel treat', dict(
+                request_key='bad-claim', at=0, portion='missing',
+                claim=dict(temperature=50000, seconds=2), fragments=[], witness='x'))['reasons'],
+                ['UNKNOWN_PORTIONS'])
+            s.tunnel('bay', 0, load=dict(id='load', source='opening', volume=2,
+                     amounts=amounts(600, 180, 700), c='0.36', n='0.012',
+                     witness='台架秤', treatment=True))
+            s.authorize('run', 'load', 0, 8)
+            s.settle('wind', 'run', 8, 20,
+                     fragments=[dict(recorder='A', start=0, end=2, minimum=56000, witness='a')])
+            for label, offsets in (('three', [0, 1, 2]), ('four', [0, 1, 2, 3])):
+                result = db.submit('tunnel treat', dict(
+                    request_key=label, at=8, portion='load',
+                    claim=dict(temperature=55000, seconds=2), witness='x',
+                    fragments=[dict(fragment=s.id('run') + ':A', offsets=offsets)]))
+                if label == 'three':
+                    self.assertEqual(result['decision'], 'accepted')
+                else:
+                    self.assertEqual(result['reasons'], ['TOO_MANY_OFFSETS'])
+            conflict = db.submit('tunnel treat', dict(
+                request_key='wrong-rule', at=8, portion='load',
+                claim=dict(temperature=50000, seconds=2), witness='x',
+                fragments=[dict(fragment=s.id('run') + ':A', offsets=[0])]))
+            self.assertEqual(conflict['reasons'], ['TREATMENT_RULE_MISMATCH'])
+            self.assertEqual(db.submit('tunnel treat', dict(
+                request_key='no-evidence', at=8, portion='load',
+                claim=dict(temperature=55000, seconds=2), witness='x',
+                fragments=[]))['reasons'], ['TREATMENT_EVIDENCE_MISSING'])
+
+    def test_unscreened_treated_pile_is_refused_at_the_door(self):
+        with Ledger(self.path) as db:
+            s = Shift(db, 'door')
+            s.tunnel('bay', 0, load=dict(id='load', source='opening', volume=2,
+                     amounts=amounts(600, 180, 700), c='0.36', n='0.012',
+                     witness='台架秤', treatment=True))
+            result = s.do('screen', 'product screen', 1, 'rejected', id='work', portion='load',
+                          input=amounts(100, 20, 100),
+                          outputs={key: dict(value, witness='分流称量') for key, value in
+                                   zip(('product', 'return', 'loss'),
+                                       (amounts(100, 20, 100), amounts(0, 0, 0),
+                                        amounts(0, 0, 0)))})
+            self.assertEqual(result, {})
+            self.assertEqual(db.get('portions', 'load')['locked'], None)
+            self.assertEqual(db.get('portions', 'load')['generation'], 1)
+            # A physical turn itself needs no interruption qualification; it is
+            # allowed, but each resulting heap begins a fresh heat epoch and so
+            # must earn treatment evidence of its own before being screened.
+            moved = s.do('turn', 'product turn', 1, id='moved', portion='load',
+                         position='new', amounts=amounts(100, 20, 100), witness='转运实称')
+            self.assertEqual(moved['remainder']['heat_epoch'], 1)
+            self.assertEqual(moved['portion']['heat_epoch'], 1)
+            for label, portion in (('after-move', 'load'), ('new-pile', 'moved')):
+                refused = s.do(label, 'product screen', 1, 'rejected', id=label,
+                               portion=portion, input=amounts(10, 1, 10),
+                               outputs={key: dict(value, witness='分流称量') for key, value in
+                                        zip(('product', 'return', 'loss'),
+                                            (amounts(10, 1, 10), amounts(0, 0, 0),
+                                             amounts(0, 0, 0)))})
+                self.assertEqual(refused, {})
+                self.assertEqual(db.get('portions', portion)['generation'],
+                                 1 if portion == 'moved' else 2)
+

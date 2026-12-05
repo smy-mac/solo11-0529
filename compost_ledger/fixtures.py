@@ -45,16 +45,25 @@ class Shift:
                 portion=portion, start=start, end=end, witness='巡检签名', recovery=recovery)
 
     def settle(self, label, segment, end, degraded, evaporated=0, out=5, expect='accepted',
-               status='complete', oxygen_segment=None, water_override=None):
+               status='complete', oxygen_segment=None, water_override=None, fragments=None):
         water = dict(added=dict(mass=0, witness='补水秤'), returned=dict(mass=0, witness='回水秤'),
                      evaporated=dict(mass=evaporated, witness='排湿秤', reservoir=self.id('condensate')))
         if water_override:
             water.update(water_override)
+        extra = {'fragments': list(fragments)} if fragments else {}
         return self.do(label, 'tunnel settle', end, expect, segment=self.id(segment), status=status,
                        air=100, energy=12, heat_loss=10, degraded=degraded, witness='风机计量',
                        water=water, oxygen=dict(id=self.id(label + '-oxygen'),
                        segment=self.id(oxygen_segment or segment), fraction='0.2', out=out,
-                       observed=end, witness='氧仪'))
+                       observed=end, witness='氧仪'), **extra)
+
+    def treat(self, label, portion, claim, fragments, pings=(), expect='accepted', at=0,
+              witness='见证员'):
+        entries = [dict(fragment=item['fragment'], offsets=item['offsets'])
+                   for item in fragments]
+        return self.do(label, 'tunnel treat', at, expect, portion=portion, witness=witness,
+                       claim=dict(temperature=claim[0], seconds=claim[1]),
+                       fragments=entries, pings=list(pings))
 
     def screen(self, name, portion, at, product, returned, loss, expect='accepted', **extra):
         return self.do(name, 'product screen', at, expect, id=self.id('screen'), portion=portion,
@@ -202,7 +211,92 @@ def linked_fixture(s):
          amounts=amounts(28, 0, 21), witness='成品出场磅单')
 
 
-FIXTURES = {'blend': blend_fixture, 'tunnel': tunnel_fixture, 'product': product_fixture,
+def treatment_fixture(s):
+    """Synthetic opening-bench heat treatment: keyed witness fragments, clock
+    relations, strict screening door, and a screen-then-turn lineage.
+
+    Returns the three scenario coordinates for direct inspection.
+    """
+    s.do('rules', 'tunnel register', 0, id=s.id('rules'),
+         rules=dict(treatment_temperature=55000, treatment_seconds=4))
+    fragments = [dict(recorder='A', start=0, end=2, minimum=56000, witness='温度计A'),
+                 dict(recorder='B', start=2, end=4, minimum=56000, witness='温度计B')]
+    offsets = [dict(fragment='{run}:A', offsets=[0, 4]),
+               dict(fragment='{run}:B', offsets=[0, 4])]
+    ping = [dict(readings=dict(A=0, B=0), witness='共同打点')]
+
+    def open_run(name, end, status, pings):
+        t = Shift(s.ledger, f'{s.name}:{name}')
+        load = t.id('load')
+        t.tunnel(t.id('bay'), 0, load=dict(id=load, source=t.id('opening'), volume=2,
+                 amounts=amounts(600, 180, 700), c='0.36', n='0.012',
+                 witness='台架秤', treatment=True))
+        t.authorize('run', load, 0, 8)
+        t.settle('wind', 'run', end, 20, fragments=fragments, status=status,
+                 expect='accepted' if status == 'complete' else 'restricted')
+        pieces = [dict(item, fragment=item['fragment'].format(run=t.id('run')))
+                  for item in offsets]
+        certificate = t.treat('cert', load, (55000, 4), pieces, pings=pings,
+                              at=end, expect='accepted' if status == 'complete' and pings
+                              else 'restricted')['certificate']
+        return t, load, certificate
+
+    def screening(t, label, at, portion, work, amounts_in, output, expect='accepted'):
+        return t.do(label, 'product screen', at, expect, id=work, portion=portion,
+                    input=amounts_in,
+                    outputs={key: dict(value, witness='分流称量') for key, value in
+                             zip(('product', 'return', 'loss'),
+                                 (output[0], output[1], output[2]))},
+                    loss_reason='落地收集实称')
+
+    kept, load, certificate = open_run('kept', 8, 'complete', ping)
+    assert certificate['status'] == 'conditional'
+    assert certificate['relations'] == [
+        {'offsets': {'A': 0, 'B': 0}, 'windows': [[0, 4]], 'longest': 4},
+        {'offsets': {'A': 4, 'B': 4}, 'windows': [[4, 8]], 'longest': 4}]
+
+    # Screen part of the heap. The treated remainder keeps the same keyed
+    # certificate even though the first screen advanced its generation.
+    first = screening(kept, 'screen-part', 8, load, kept.id('screen-part'),
+                      amounts(290, 90, 350),
+                      [amounts(250, 40, 250), amounts(40, 40, 70), amounts(0, 10, 30)])
+    assert first['screening']['certificates'] == [kept.id('cert')]
+    second = screening(kept, 'screen-again', 8, load, kept.id('screen-again'),
+                       amounts(100, 30, 120),
+                       [amounts(80, 10, 80), amounts(20, 10, 10), amounts(0, 10, 30)])
+    assert second['screening']['signature'] == 'inherited'
+
+    # Physically move part of the original heap. Both halves enter a new heat
+    # epoch and can no longer lean on the old fragments.
+    turn = kept.do('turn', 'product turn', 8, id=kept.id('turned'), portion=load,
+                   position=kept.id('new'), amounts=amounts(100, 30, 120), witness='转运实称')
+    assert totals(turn['remainder']['parts']) == amounts(90, 30, 110)
+    assert turn['portion']['treatment'] and turn['portion']['heat_epoch'] == 1
+    for label, portion in (('screen-turned', kept.id('turned')), ('screen-left', load)):
+        result = kept.do(label, 'product screen', 9, 'rejected', id=kept.id(label),
+                         portion=portion, input=amounts(10, 10, 10),
+                         outputs={key: dict(value, witness='分流称量') for key, value in
+                                  zip(('product', 'return', 'loss'),
+                                      (amounts(10, 10, 10), amounts(0, 0, 0), amounts(0, 0, 0)))})
+        assert result == {}
+
+    # Planned haulage needs no fresh interruption qualification and moves nothing.
+    kept.do('plan-turn', 'product turn', 9, id=kept.id('planned'), portion=kept.id('turned'),
+            position=kept.id('third'), amounts=amounts(10, 0, 10), witness='搬运计划',
+            plan=True)
+
+    dropped, _, dropped_certificate = open_run('noping', 8, 'complete', [])
+    assert dropped_certificate['status'] == 'insufficient'
+    assert min(relation['longest'] for relation in dropped_certificate['relations']) == 2
+
+    cut, _, cut_certificate = open_run('cut', 7, 'interrupted', ping)
+    assert cut_certificate['status'] == 'insufficient'
+    assert cut_certificate['relations'][1]['windows'] == [[4, 7]]
+    return {'kept': certificate, 'noping': dropped_certificate, 'cut': cut_certificate}
+
+
+FIXTURES = {'treatment': treatment_fixture, 'blend': blend_fixture,
+            'tunnel': tunnel_fixture, 'product': product_fixture,
             'return': return_fixture, 'linked': linked_fixture}
 
 

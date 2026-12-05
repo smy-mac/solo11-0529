@@ -9,7 +9,8 @@ TABLES = '''configurations openings portions feed_lots blend_batches blend_plans
 structure_surveys tunnels authorizations aeration_intervals oxygen_readings
 heat_moisture_balances gas_entries exhaust_water disputes turning_receipts
 turning_plans screening_lots temperature_observations maturity_tests
-product_dispatches withdrawals portion_entries'''.split()
+product_dispatches withdrawals portion_entries heat_fragments
+heat_certificates'''.split()
 
 
 class Rejected(ValueError):
