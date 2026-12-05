@@ -1,4 +1,4 @@
-from .blend import qualify, survey
+from .blend import qualify, survey, water_account_key
 from .model import (config_register, merge, opening, ready, split, temperature,
                     totals, update, vector)
 from .store import number, require, second, text
@@ -100,8 +100,23 @@ def oxygen(ledger, data, interval, air, config, p):
     return result, reasons
 
 
+def named_bucket(item):
+    """Return the explicit bucket id of a water leg, or ``None`` when the leg
+    does not name one. A present-but-blank/non-string bucket is invalid and
+    must fail the leg check rather than silently fall back to the pool."""
+    if 'bucket' not in item or item.get('bucket') is None:
+        return None
+    bucket = item['bucket']
+    return bucket if isinstance(bucket, str) and bool(bucket.strip()) else False
+
+
+def leg_pool_name(item):
+    name = item.get('reservoir')
+    return name if isinstance(name, str) and bool(name.strip()) else None
+
+
 def water(ledger, data, interval, parts):
-    raw = data.get('water', {})
+    raw = data.get('water', {}) or {}
     measured = {}
     for leg in ('added', 'returned', 'evaporated'):
         item = raw.get(leg) or {}
@@ -109,31 +124,57 @@ def water(ledger, data, interval, parts):
     a, c, e = (measured[key] for key in ('added', 'returned', 'evaporated'))
     evidence = all(value is not None and isinstance(raw[key].get('witness'), str)
                    and raw[key]['witness'].strip() for key, value in measured.items())
-    reservoir = None
+    returned = raw.get('returned') or {}
+    evaporated = raw.get('evaporated') or {}
+    return_bucket = named_bucket(returned)
+    evap_bucket = named_bucket(evaporated)
+    # ``False`` means a bucket field was supplied but is unusable.
+    evidence = evidence and return_bucket is not False and evap_bucket is not False
+    return_account = None
+    return_key = None
     if c:
-        reservoir = ledger.get('exhaust_water', raw['returned'].get('reservoir'), False)
-        evidence = evidence and reservoir and reservoir['balance'] >= c
+        pool = leg_pool_name(returned)
+        evidence = evidence and pool is not None
+        if pool is not None:
+            return_key = water_account_key(pool, return_bucket if return_bucket else None)
+            return_account = ledger.get('exhaust_water', return_key, False)
+            evidence = evidence and return_account is not None and return_account['balance'] >= c
+    evap_pool = None
     if e:
-        name = raw['evaporated'].get('reservoir')
-        evidence = evidence and isinstance(name, str) and bool(name.strip())
+        evap_pool = leg_pool_name(evaporated)
+        evidence = evidence and evap_pool is not None
     valid = bool(evidence and totals(parts)['w'] + a + c >= e)
-    result = dict(measured=measured, evidence=raw, posted=valid)
+    evap_key_bucket = evap_bucket if isinstance(evap_bucket, str) else None
+    result = dict(measured=measured, evidence=raw, posted=valid,
+                  return_account=return_key if c else None,
+                  evaporated_account=water_account_key(evap_pool, evap_key_bucket)
+                  if e and evap_pool else None)
     if not valid:
         ledger.put('disputes', f"water:{interval}:{ledger.seq}", result)
         return parts, result
     if c:
-        drawn, left = split(reservoir['parts'], dict(b=0, i=0, w=c))
-        ledger.put('exhaust_water', raw['returned']['reservoir'],
-                   dict(balance=reservoir['balance'] - c, parts=left), True)
+        drawn, left = split(return_account['parts'], dict(b=0, i=0, w=c))
+        ledger.put('exhaust_water', return_key,
+                   dict(return_account, balance=return_account['balance'] - c, parts=left), True)
         merge(parts, drawn)
     if a:
         parts[f'water:{interval}'] = dict(b=0, i=0, w=a, c=0, n=0)
     if e:
-        name = raw['evaporated']['reservoir']
         drawn, parts = split(parts, dict(b=0, i=0, w=e))
-        pool = ledger.get('exhaust_water', name, False) or dict(balance=0, parts={})
-        ledger.put('exhaust_water', name, dict(balance=pool['balance'] + e,
-                   parts=merge(pool['parts'], drawn)), True)
+        if evap_bucket:
+            # Bucket-tagged condensate is stored under its own account row,
+            # separate from the legacy pool-only balance of the same pool.
+            key = water_account_key(evap_pool, evap_bucket)
+            account = ledger.get('exhaust_water', key, False) or dict(
+                balance=0, parts={}, kind='bucket', pool=evap_pool, bucket=evap_bucket)
+            ledger.put('exhaust_water', key,
+                       dict(account, balance=account['balance'] + e,
+                            parts=merge(account['parts'], drawn)), True)
+        else:
+            name = evaporated['reservoir']
+            pool = ledger.get('exhaust_water', name, False) or dict(balance=0, parts={})
+            ledger.put('exhaust_water', name, dict(balance=pool['balance'] + e,
+                       parts=merge(pool['parts'], drawn)), True)
     return parts, result
 
 
