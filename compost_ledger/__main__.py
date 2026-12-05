@@ -7,7 +7,7 @@ from .audit import audit
 from .store import Ledger, Rejected, TABLES, dump
 
 
-GROUPS = dict(blend='register plan charge survey',
+GROUPS = dict(blend='register plan charge survey intake intake-evidence intake-post',
               tunnel='register authorize settle observe reconcile-water',
               product='register turn screen observe test dispatch withdraw-test')
 

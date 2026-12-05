@@ -9,7 +9,7 @@ TABLES = '''configurations openings portions feed_lots blend_batches blend_plans
 structure_surveys tunnels authorizations aeration_intervals oxygen_readings
 heat_moisture_balances gas_entries exhaust_water disputes turning_receipts
 turning_plans screening_lots temperature_observations maturity_tests
-product_dispatches withdrawals portion_entries'''.split()
+product_dispatches withdrawals portion_entries intake_batches intake_facts'''.split()
 
 
 class Rejected(ValueError):
@@ -199,5 +199,5 @@ class Ledger:
         return max(options, key=lambda c: c['effective'], default=DEFAULT)
 
 
-ACTUAL = {'blend charge', 'product turn', 'product screen', 'tunnel settle',
+ACTUAL = {'blend charge', 'blend intake-post', 'product turn', 'product screen', 'tunnel settle',
           'tunnel reconcile-water', 'product dispatch', 'product withdraw-test'}

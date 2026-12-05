@@ -31,6 +31,16 @@ python3 -B -m unittest
 
 规则键 `water, cn, volume, porosity, temperature` 为闭区间。其余键为 `dry_density, water_density`（g/L），`oxygen_rate`（L/g），`oxygen_min`（L），`heat_rate, latent`（kJ/g），`capacity`（kJ/°C），`respiration, spacing, temperature_band, foreign_a, foreign_b`。未提供的键沿用合成默认值。水率、C/N、实测体积和孔隙分开判定。实际入堆会保存来源与称量，受限实料仍可查。增加负荷前应有适用配置、适用世代的结构证据。
 
+## 地磅进料验收
+
+| 命令 | 字段 |
+| --- | --- |
+| `blend intake` | `id, witness, loaded, empty`。`loaded` 为 `[{ticket, truck, gross, supplier, moisture, degradable, c, n, position, candidates}]`，`empty` 为 `[{ticket, tare}]`。只处理同一封账批次内的完整磅单，最多八车；每车必须配一张票，每张空车票只能配一次，净重须为正，整批拼不出完整配对即拒收。|
+| `blend intake-evidence` | `id, batch, witness`，`pairs: [{loaded, empty}]` 对号、`excludes: [{loaded, empty}]` 排除配对。会排除最后一套完整配对的补证拒收，保留此前的入库事实和待认状态。|
+| `blend intake-post` | `id, batch, tickets, witness`。单车净重在所有完整配对中都相同才可独立过账；多车须带 `combine: {silo, witness}` 具名实合仓报送，且同一供货方、同一组成、共同确认净重（按每套配对下各自净重求和核对），作为一份联合来源入库。同一张重车票只能进入一笔入库事实。|
+
+首报与补证只登记磅单、配对候选和建议，不过账。`blend show 批次 --table intake_batches` 查看待认车辆与建议，包括多领料会放弃的分车能力。合仓实报并入库后，后补的对号记录只确认原各车称重结果，不生成新的单车库存，也不拆回联合来源。
+
 ## 通风和补证
 
 | 命令 | 字段 |
@@ -59,4 +69,4 @@ python3 -B -m unittest
 
 ## 查账
 
-组内 `show ID` 展示当前对象和依据，可选 `--table` 查询专用记录（如 `aeration_intervals`、`screening_lots` 或 `withdrawals`）。省略 `ID` 列出该表。`audit --as-of SEQ` 和 `show --as-of SEQ` 重建指定提交时已知状态。当前审计独立重放原请求与实绩，核对物化状态、氧与热湿证据、份额、出场依赖及三分量总账，列出差异、争议和未知。
+组内 `show ID` 展示当前对象和依据，可选 `--table` 查询专用记录（如 `aeration_intervals`、`screening_lots` 或 `withdrawals`）。省略 `ID` 列出该表。`audit --as-of SEQ` 和 `show --as-of SEQ` 重建指定提交时已知状态。当前审计独立重放原请求与实绩，核对物化状态、氧与热湿证据、份额、出场依赖及三分量总账，列出差异、争议和未知。审计的 `intake` 节另从原始磅单和截至查询序号的补证复核入库覆盖，给出批次净重、已入库净重、仍待认领净重（单列，不算耗损或可用库存）以及每笔入库在办理当时覆盖的车辆；重复覆盖或漏记车辆会列入差异。
