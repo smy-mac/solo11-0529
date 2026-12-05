@@ -19,7 +19,7 @@ def parser():
     groups.add_parser('init')
     groups.add_parser('demo')
     fixture = groups.add_parser('fixture')
-    fixture.add_argument('name', choices=[*GROUPS, 'linked', 'return'])
+    fixture.add_argument('name', choices=[*GROUPS, 'linked', 'return', 'bag'])
     check = groups.add_parser('audit')
     check.add_argument('--as-of', type=int)
     for name, commands in GROUPS.items():
@@ -50,7 +50,8 @@ def show(ledger, args):
     entity = rows[args.id]
     history = {table: {key: row for key, row in states.items()
                       if row.get('portion') == args.id or row.get('tunnel') == args.id or
-                      row.get('source') == args.id or row.get('target') == args.id}
+                      row.get('source') == args.id or row.get('target') == args.id or
+                      row.get('order') == args.id or row.get('order_id') == args.id}
                for table, states in state.items()}
     return {'object': entity, 'history': {key: value for key, value in history.items() if value}}
 

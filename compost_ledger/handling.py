@@ -1,3 +1,4 @@
+from . import bagging
 from .model import (COMPONENTS, config_register, make_portion, mass, opening, ready,
                     split, totals, update, vector)
 from .store import require, text
@@ -59,6 +60,10 @@ def screen(ledger, data, config):
         amounts = vector(data['input']) if 'input' in data else totals(p['parts'])
     incoming, remaining = split(p['parts'], amounts)
     require(mass(incoming) > 0, 'EMPTY_SCREEN_INPUT')
+    bag_spec = bagging.parse_bagging(data)
+    if bag_spec is not None:
+        return settle_bag_screen(ledger, data, p, work, amounts, incoming,
+                                 remaining, bag_spec, old)
     names = ('product', 'return', 'loss')
     outputs = {kind: vector(data['outputs'][kind]) for kind in names}
     witnesses = {kind: text(data['outputs'][kind]['witness']) for kind in names}
@@ -90,3 +95,85 @@ def screen(ledger, data, config):
             row['destinations'][kind] = make_portion(ledger, location, kind, parts)['id']
     ledger.put('screening_lots', work, row, replace=old is not None)
     return {'screening': row}, reasons
+
+
+def settle_bag_screen(ledger, data, p, work, amounts, incoming, remaining, spec, old):
+    """Explicit bag notation: whole pile -> 2..6 weighed bags, no return/loss.
+
+    Three-component closure reuses the SCREEN_*_IMBALANCE dispute/correction
+    path.  Only after closure do the named co-weighing witnesses have to be
+    simultaneously satisfiable; a conflict raises BAG_WITNESS_CONFLICT before
+    any material is deducted or any bag portion is created.
+    """
+    at = data['at']
+    # Bag notation covers the whole screened pile with no return or loss leg.
+    legacy_outputs = data.get('outputs')
+    if isinstance(legacy_outputs, dict):
+        for kind in ('return', 'loss'):
+            if kind in legacy_outputs and mass(vector(legacy_outputs[kind])) > 0:
+                require(False, 'BAG_RETURN_LOSS_UNSUPPORTED')
+    require(amounts == totals(p['parts']), 'BAG_WHOLE_PILE_ONLY')
+
+    source_key = spec['source']
+    require(source_key in incoming, 'UNKNOWN_BAG_SOURCE')
+    source_grams = incoming[source_key]['b']
+
+    gaps = {key: amounts[key] - sum(bag['amounts'][key] for bag in spec['bags'])
+            for key in COMPONENTS}
+    reasons = ['SCREEN_' + key.upper() + '_IMBALANCE' for key in COMPONENTS if gaps[key]]
+
+    witness_keys = []
+    for witness in spec['witnesses']:
+        key = witness['id'] or f"{work}:w{witness['index'] + 1}"
+        witness['key'] = key
+        witness_keys.append(key)
+
+    # Closure is checked first; only a closed weighing is checked against the
+    # co-weighing witness system.  A contradictory evidence set is recorded as a
+    # screen dispute (distinct BAG_WITNESS_CONFLICT code) exactly like an
+    # imbalance: the source pile stays undeducted and no bag is minted.
+    analysis = None
+    if not reasons:
+        analysis = bagging.analyze_spec(spec, source_grams)
+        if not analysis['feasible']:
+            reasons.append('BAG_WITNESS_CONFLICT')
+
+    row = dict(portion=p['id'], at=at, input=amounts, mode='bags',
+               bagging=spec, delta=gaps, evidence=data['action_id'],
+               corrects=data.get('corrects'),
+               status='disputed' if reasons else 'settled', reasons=reasons)
+
+    if reasons:
+        # Weighing or evidence does not settle: lock the source pile and keep
+        # the submission as a disputable lot so a corrects submission can close
+        # it.  No material is deducted and no bags are generated.
+        update(ledger, p, at, locked=work)
+        ledger.put('disputes', 'screen:' + data['action_id'], row)
+        ledger.put('screening_lots', work, row, replace=old is not None)
+        return {'screening': row}, reasons
+
+    # Closure and witness system both hold: deduct the whole input pile and
+    # mint one verifiable product portion per bag.  The per-source parts used
+    # for the portions are the pro-rata book split (uniform within a bag); the
+    # true between-bag source allocation stays the stored feasible relation.
+    update(ledger, p, at, remaining, renew=True, locked=None)
+    bag_rows, destinations, contributions = [], {}, {}
+    for bag in spec['bags']:
+        book_parts, _ = split(incoming, bag['amounts'])
+        contributions[bag['id']] = book_parts
+        position = bag['position'] or f'{work}:{bag["id"]}'
+        location = dict(id=bag['id'], position=position, at=at, witness=bag['witness'])
+        portion_id = make_portion(ledger, location, 'product', book_parts,
+                                  screen_work=work, bag_mode=True,
+                                  bag_source=source_key)['id']
+        destinations[bag['id']] = portion_id
+        bag_rows.append(dict(id=bag['id'], portion=portion_id, witness=bag['witness'],
+                             position=position, amounts=bag['amounts']))
+
+    row.update(status='settled', destinations=destinations, bags=bag_rows,
+               contributions=contributions,
+               allocation=dict(source=source_key, source_grams=source_grams,
+                               ranges=analysis['ranges'], witness_keys=witness_keys,
+                               feasible=True))
+    ledger.put('screening_lots', work, row, replace=old is not None)
+    return {'screening': row}, []

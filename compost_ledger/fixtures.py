@@ -1,6 +1,7 @@
 """Offline synthetic shifts, submitted through the same transaction API as the CLI."""
 from fractions import Fraction
 
+from . import bagging
 from .audit import audit
 from .model import totals
 
@@ -202,8 +203,90 @@ def linked_fixture(s):
          amounts=amounts(28, 0, 21), witness='成品出场磅单')
 
 
+    s.test('lab', product, 1, at + 10, 60, '0.01')
+    s.do('dispatch', 'product dispatch', at + 70, portion=product, use='A',
+         recipient='合成试用方', amounts=amounts(28, 0, 21), witness='成品出场磅单')
+
+
+def bag_fixture(s):
+    """分袋记法 + 来源限额提货的端到端回归（题目给定的数值链）。"""
+    # 一堆可降解干质 200 g：U 来源 40 g，其他来源 160 g。
+    s.feed('U', 40, 0, '0.5', '0.01')
+    s.feed('O', 160, 0, '0.5', '0.01')
+    pile = s.id('pile')
+    s.do('merge', 'blend charge', 1, 'restricted', id=pile,
+         sources=[dict(id=s.id('U'), mass=40), dict(id=s.id('O'), mass=160)],
+         position=s.id('bay'), witness='合堆实称')
+    work = s.id('bag-work')
+    source_u = s.id('U-scale')
+    bag_spec = dict(
+        source=source_u,
+        bags=[dict(id='A', witness='A袋三分量磅单', amounts=amounts(50, 0, 0)),
+              dict(id='B', witness='B袋三分量磅单', amounts=amounts(50, 0, 0)),
+              dict(id='C', witness='C袋三分量磅单', amounts=amounts(50, 0, 0)),
+              dict(id='D', witness='D袋三分量磅单', amounts=amounts(50, 0, 0))],
+        witnesses=[dict(id=s.id('uw-ab'), witness='合称见证：A 与 B 共含 U 20 g',
+                        bags=['A', 'B'], grams=20),
+                   dict(id=s.id('uw-bc'), witness='合称见证：B 与 C 共含 U 20 g',
+                        bags=['B', 'C'], grams=20)])
+    screen = s.do('screen', 'product screen', 10, 'accepted', id=work,
+                  portion=pile, bagging=bag_spec)['screening']
+    assert screen['status'] == 'settled' and screen['allocation']['feasible']
+    assert screen['allocation']['ranges']['A'] == {'min': Fraction(0), 'max': Fraction(20)}
+    # 同比摊出的账面 U 是每袋 10 g，只是记账分量（保存在工次行里），不是实测分配。
+    assert screen['contributions']['A'][source_u]['b'] == 10
+    assert set(s.ledger.rows('portions')) >= {'A', 'B', 'C', 'D'}
+
+    s.test('test-A', 'A', 1, 100, 60, '0.01')
+    s.test('test-B', 'B', 1, 200, 60, '0.01')
+    order = dict(id=s.id('U-order'), source=source_u, limit=12)
+
+    first = s.do('A-first', 'product dispatch', 300, 'accepted', portion='A', use='A',
+                 recipient='买方甲', amounts=amounts(25, 0, 0),
+                 witness='A车出场磅单', order=order)
+    assert first['quota']['truck'] == {'min': Fraction(0), 'max': Fraction(10)}
+    assert first['quota']['cumulative']['max'] == 10
+    assert first['dispatch']['witness_keys'] == [s.id('uw-ab'), s.id('uw-bc')]
+
+    # 第二车从仍满的 B 袋提 5 g：联合重核下累计真实上界为 10 g，受理。
+    b5 = s.do('B-five', 'product dispatch', 310, 'accepted', portion='B', use='A',
+              recipient='买方甲', amounts=amounts(5, 0, 0), witness='B车出场磅单',
+              order=dict(id=s.id('U-order')))
+    assert b5['quota']['truck']['max'] == 2
+    assert b5['quota']['cumulative'] == {'min': Fraction(2), 'max': Fraction(10)}
+
+    # A 余袋 25 g 做合格的当前世代检测后再申请整袋交出。
+    s.test('retest-A', 'A', 2, 400, 60, '0.01')
+    s.do('A-remainder', 'product dispatch', 500, 'rejected', portion='A', use='A',
+         recipient='买方甲', amounts=amounts(25, 0, 0), witness='A余袋出场磅单',
+         order=dict(id=s.id('U-order')))
+    assert s.receipts['A-remainder']['reasons'] == ['SOURCE_LIMIT_NOT_PROVEN']
+
+    dispatches = {key: row for key, row in s.ledger.rows('product_dispatches').items()
+                  if key.startswith(s.name + ':')}
+    assert len(dispatches) == 2
+    assert sum(row['amounts']['b'] for row in dispatches.values()) == 30
+    assert totals(s.ledger.get('portions', 'A')['parts']) == amounts(25, 0, 0)
+    assert totals(s.ledger.get('portions', 'B')['parts']) == amounts(45, 0, 0)
+    order_row = s.ledger.get('source_orders', s.id('U-order'))
+    assert len(order_row['deliveries']) == 2 and order_row['limit'] == 12
+
+    # 三车若合计交付，U 的真实来源上界是 20 g（暂缓/挡下均未记成超限已证实）。
+    lot = s.ledger.get('screening_lots', work)
+    projection = bagging.evaluate_delivery(lot, order_row['deliveries'], 'A', Fraction(1, 2))
+    assert projection['cumulative'] == {'min': Fraction(2), 'max': Fraction(20)}
+
+    # 重送原车单（新请求键、同一实作编号）只引用旧实绩。
+    ref = s.ledger.submit('product dispatch', dict(
+        request_key=s.id('A-first-copy'), action_id=s.id('A-first'), at=300,
+        portion='A', use='A', recipient='买方甲', amounts=amounts(25, 0, 0),
+        witness='A车出场磅单', order=order))
+    assert ref['decision'] == 'reference'
+    assert ref['changes'] == {'fact_seq': s.receipts['A-first']['seq']}
+
+
 FIXTURES = {'blend': blend_fixture, 'tunnel': tunnel_fixture, 'product': product_fixture,
-            'return': return_fixture, 'linked': linked_fixture}
+            'return': return_fixture, 'linked': linked_fixture, 'bag': bag_fixture}
 
 
 def run(ledger, name):
